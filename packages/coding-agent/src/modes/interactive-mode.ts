@@ -380,6 +380,7 @@ import {
 	cfgTuiCopyOnSelect,
 	cfgTuiWheelLines,
 	cfgTuiScrollbar,
+	cfgTuiStickyPrompt,
 	cfgTuiExitTranscript,
 	cfgTuiFullscreenMouse,
 	cfgTuiTextSizing,
@@ -604,6 +605,7 @@ const cfgLiveUiSettings = combine({
 	"tui.copyOnSelect": cfgTuiCopyOnSelect,
 	"tui.wheelLines": cfgTuiWheelLines,
 	"tui.scrollbar": cfgTuiScrollbar,
+	"tui.stickyPrompt": cfgTuiStickyPrompt,
 	"tui.exitTranscript": cfgTuiExitTranscript,
 	"tui.fullscreenMouse": cfgTuiFullscreenMouse,
 	"tui.titleState": cfgTuiTitleState,
@@ -2265,6 +2267,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#frame.copyOnSelect.set(cfgTuiCopyOnSelect.get(this.settings));
 		this.#frame.wheelLines.set(cfgTuiWheelLines.get(this.settings));
 		this.#frame.scrollbar.set(cfgTuiScrollbar.get(this.settings));
+		this.#frame.stickyPrompt.set(cfgTuiStickyPrompt.get(this.settings));
 		this.#frame.exitTranscript.set(cfgTuiExitTranscript.get(this.settings));
 		this.#frame.fullscreenMouse.set(cfgTuiFullscreenMouse.get(this.settings));
 		const hyperlinks = cfgTuiHyperlinks.get(this.settings);
@@ -3984,6 +3987,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				"tui.copyOnSelect",
 				"tui.wheelLines",
 				"tui.scrollbar",
+				"tui.stickyPrompt",
 				"tui.exitTranscript",
 				"tui.fullscreenMouse",
 			)

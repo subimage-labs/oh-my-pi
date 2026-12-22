@@ -63,6 +63,7 @@ export interface ShellStartOptions extends Pick<
 	| "copyOnSelect"
 	| "wheelLines"
 	| "scrollbar"
+	| "stickyPrompt"
 	| "exitTranscript"
 	| "spinnerInterval"
 	| "reduceMotion"
@@ -245,6 +246,7 @@ export class Shell {
 			...(options.copyOnSelect ? { copyOnSelect: options.copyOnSelect } : {}),
 			...(options.wheelLines ? { wheelLines: options.wheelLines } : {}),
 			...(options.scrollbar ? { scrollbar: options.scrollbar } : {}),
+			...(options.stickyPrompt ? { stickyPrompt: options.stickyPrompt } : {}),
 			...(options.exitTranscript ? { exitTranscript: options.exitTranscript } : {}),
 			...(options.clear ? { clear: true } : {}),
 			...(options.holdFirstFrame ? { holdFirstFrame: true } : {}),

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `TermBackendOptions.stickyPrompt` (`HostOptions.stickyPrompt`) pins the prompt a scrolled fullscreen transcript belongs to over the top of its window, above a rule row whose `Prev`, `Next` and `Latest` move between prompts and back to the tail.
+
 ## [19.8.7] - 2026-12-21
 
 ### Added

@@ -591,6 +591,18 @@ export const cfgTuiScrollbar = register({
 	},
 });
 
+export const cfgTuiStickyPrompt = register({
+	id: "tui.stickyPrompt",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "appearance",
+		group: "Display",
+		label: "Fullscreen Sticky Prompt",
+		description: "Pin the prompt you scrolled past at the top of the fullscreen transcript (default false).",
+	},
+});
+
 export const cfgTerminalShowProgress = register({
 	id: "terminal.showProgress",
 	type: "boolean",

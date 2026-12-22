@@ -206,6 +206,7 @@ export class AppFrame {
 	readonly copyOnSelect: Signal<boolean> = signal(true);
 	readonly wheelLines: Signal<number> = signal(0);
 	readonly scrollbar: Signal<boolean> = signal(true);
+	readonly stickyPrompt: Signal<boolean> = signal(false);
 	readonly exitTranscript: Signal<boolean> = signal(true);
 	readonly fullscreenMouse: Signal<boolean> = signal(true);
 	readonly #shape: Signal<string>;
@@ -316,6 +317,7 @@ export class AppFrame {
 			copyOnSelect: this.copyOnSelect,
 			wheelLines: this.wheelLines,
 			scrollbar: this.scrollbar,
+			stickyPrompt: this.stickyPrompt,
 			exitTranscript: this.exitTranscript,
 			fullscreenMouse: this.fullscreenMouse,
 			...(this.#terminal?.clock ? { clock: this.#terminal.clock } : {}),

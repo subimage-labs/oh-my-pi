@@ -231,6 +231,19 @@ is left as it was.
   there on fit (scrolled to the end, a taller screen, the blocks below
   removed) follows the tail again; an anchor row past a block that shrank is
   clamped; an anchor node that left `main` follows the tail.
+- With `stickyPrompt` on, the nearest prompt (`isPrompt`) at or above the
+  window's top row is pinned over that row once its text has scrolled above
+  it: the row its painter keeps in a one-row allocation (else its first text
+  row) over a rule row. A click unfolds it, down to half the window's
+  transcript rows, its first image or the next prompt. The pin covers rows
+  instead of pushing them, so the reading position never moves; what it
+  cuts is clipped as at the window's top. The rule row docks `Prev`, `Next`
+  and `Latest` at its right end: a press scrolls by `previous-prompt`,
+  `next-prompt` or `end`, and a word with nowhere to go is dimmed. A prompt
+  move lands with that prompt pinned over the start of its answer, or as
+  without the option where no window can pin it. A page down skips no row
+  under a pin, and an accepted search result or a keyboard selection's new
+  row shows below it. The search bar hides the pin.
 - `TermBackend.scroll(by)` (`Host.scroll`) moves it by a page (the window less
   one row), a row count, to `start`, or to `end` (following). It returns false
   when no window is on screen (inline, a fullscreen layer up, Tern) so the

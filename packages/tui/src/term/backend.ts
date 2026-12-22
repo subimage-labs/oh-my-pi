@@ -37,6 +37,7 @@ import { DEFAULT_CELL, layoutCell } from "../driver/images/fit";
 import type { TerminalImages } from "../driver/images/store";
 import { KITTY_PLACEHOLDER } from "../driver/images/kitty";
 import { clipViewportImages, maskOverlayImages } from "../driver/images/viewport";
+import { coveredCells } from "../driver/output/ansi";
 import { bubbleEvent, bubbleKey, bubblePaste, keypathOf, pathTo } from "../dispatch";
 import type { KeyEvent } from "../events";
 import type { ScrollRequest, UiNode } from "../node";
@@ -66,7 +67,7 @@ import {
 	type PointerHover,
 	releasePaintCache,
 } from "./paint";
-import { plainTranscriptText } from "./transcript-cells";
+import { isTranscriptImage, plainTranscriptText } from "./transcript-cells";
 import {
 	type TranscriptDocument,
 	type TranscriptEntry,
@@ -117,8 +118,42 @@ interface SessionWindow {
 	/** Transcript rows on screen (the indicator row included). */
 	readonly rows: number;
 	readonly width: number;
+	/** Transcript rows it shows wherever it is scrolled: `rows`, less the indicator's without the scrollbar. */
+	readonly least: number;
 	/** The wheel scrolls it: no modal sheet owns the pointer. */
 	readonly wheel: boolean;
+}
+
+/** A word on the pinned prompt's rule row: the cells it takes and the scroll a press on them does. */
+interface PinControl {
+	readonly from: number;
+	readonly to: number;
+	/** Undefined while that move has nowhere to go: a press does nothing. */
+	readonly by: "previous-prompt" | "next-prompt" | "end" | undefined;
+}
+
+/** The rule row under a pinned prompt, and the words on it. */
+interface PinBar {
+	readonly row: string;
+	readonly controls: readonly PinControl[];
+}
+
+/** The rows of a prompt its pin shows: `take` rows of `source` from row `first`. */
+interface PinExtent {
+	readonly node: UiNode;
+	/** Index of the prompt in the transcript. */
+	readonly at: number;
+	readonly source: readonly string[];
+	readonly first: number;
+	readonly take: number;
+}
+
+/** The prompt pinned over the top rows of the fullscreen transcript window. */
+interface PinnedPrompt {
+	readonly node: UiNode;
+	/** The rows drawn: the prompt's rows (one while folded), then the rule row. */
+	readonly rows: readonly string[];
+	readonly bar: PinBar;
 }
 
 /** Options for replaying terminal scrollback from the current transcript. */
@@ -186,6 +221,12 @@ export interface TermBackendOptions {
 	readonly exitTranscript?: Accessor<boolean>;
 	/** Whether a transcript node starts a semantic prompt. */
 	readonly isPrompt?: (node: UiNode) => boolean;
+	/**
+	 * Pin the prompt a scrolled fullscreen transcript belongs to over the top of its window, above a
+	 * rule row whose words move between prompts. Needs {@link isPrompt}, whose answer for a node must
+	 * not change. Default false.
+	 */
+	readonly stickyPrompt?: Accessor<boolean>;
 	/**
 	 * Mark replayed history rows again (OSC 133 prompt zones). Off where the terminal keeps the marks a
 	 * scrollback clear erased, so each replay would add another set. Default true.
@@ -266,6 +307,16 @@ interface Pin {
 function screenAbove(pin: Pin | undefined, width: number, height: number): number {
 	if (!pin || pin.width !== width || pin.height !== height) return 0;
 	return pin.bottom ? Math.max(0, height - pin.span) : pin.below;
+}
+
+/** The words docked on a pinned prompt's rule row, in order. */
+const PIN_WORDS = ["Prev", "Next", "Latest"] as const;
+
+/** Index of the last row of `rows` that shows text, -1 without one. */
+function lastTextRow(rows: readonly string[]): number {
+	let last = rows.length - 1;
+	while (last >= 0 && !plainTranscriptText(rows[last]!).trim()) last--;
+	return last;
 }
 
 interface Placed {
@@ -562,6 +613,16 @@ export class TermBackend {
 	#search: TranscriptSearch | undefined;
 	/** The fullscreen transcript window the last frame drew; undefined when none is on screen. */
 	#window: SessionWindow | undefined;
+	/** The prompt the last frame pinned over the top of {@link #window}; its rows cover transcript rows. */
+	#pinned: PinnedPrompt | undefined;
+	/** The pinned prompt a click unfolded; it folds again once another one, or none, is pinned. */
+	#unfolded: UiNode | undefined;
+	/** The search result just accepted: the next frame shows it under the pin. */
+	#accepted: ScrollAnchor | undefined;
+	/** The last {@link #promptAbove} answer: `main[at]` is the nearest prompt for blocks `at` to `index`. */
+	#governing: { readonly main: readonly UiNode[]; readonly index: number; readonly at: number } | undefined;
+	/** The last {@link #lastPrompt} answer. */
+	#final: { readonly main: readonly UiNode[]; readonly at: number } | undefined;
 	#index: TranscriptIndex | undefined;
 	#pointer: TranscriptPointer | undefined;
 	#pointerFocused = true;
@@ -711,12 +772,15 @@ export class TermBackend {
 	scroll(by: TranscriptScroll): boolean {
 		const view = this.#window;
 		if (!this.#running || !view) return false;
-		const page = Math.max(1, view.rows - 1);
+		// The pinned prompt covers transcript rows: a page is what shows below it.
+		const shown = view.rows - (this.#pinned?.rows.length ?? 0);
+		const page = Math.max(1, shown - 1);
 		if (by === "previous-prompt" || by === "next-prompt") {
 			const main = untrack(() => this.#surface.main());
 			const top = this.#anchor ?? view.top;
 			if (!top || !this.#options.isPrompt) return false;
 			const step = by === "next-prompt" ? 1 : -1;
+			if (this.#options.stickyPrompt?.() && this.#stepPinned(main, step, view)) return true;
 			let index = main.indexOf(top.node);
 			if (step > 0 || top.row === 0) index += step;
 			for (; index >= 0 && index < main.length; index += step) {
@@ -728,25 +792,24 @@ export class TermBackend {
 			}
 			return true;
 		}
-		if (by === "half-up" || by === "half-down")
-			by = (by === "half-up" ? -1 : 1) * Math.max(1, Math.floor(view.rows / 2));
+		const down = by === "page-down" || by === "half-down";
+		if (by === "half-up" || by === "half-down") by = (by === "half-up" ? -1 : 1) * Math.max(1, Math.floor(shown / 2));
 		const delta =
-			typeof by === "number"
-				? by
-				: by === "page-up"
-					? -page
-					: by === "page-down"
-						? page
-						: by === "line-up"
-							? -1
-							: by === "line-down"
-								? 1
-								: 0;
+			typeof by === "number" ? by : by === "page-up" ? -page : by === "line-up" ? -1 : by === "line-down" ? 1 : 0;
 		const doc = this.#index!.read();
 		const maxTop = Math.max(0, doc.rows - view.rows);
 		const origin = this.#anchor && doc.entry(this.#anchor.node);
 		const from = origin ? origin.top + Math.min(this.#anchor!.row, origin.size - 1) : maxTop;
-		this.#seek(by === "start" ? 0 : by === "end" ? maxTop : from + delta, doc);
+		// The row a page down puts on top without a pin: every row above it has been on screen.
+		const next = from + Math.max(1, view.rows - 1);
+		let to = by === "start" ? 0 : by === "end" ? maxTop : by === "page-down" ? next : from + delta;
+		if (down) {
+			// The pin a page or half page down lands under decides how far it goes: the first row below
+			// that pin is no further than `next`, so a pin that appears or grows on the way hides no row.
+			to = Math.min(to, maxTop);
+			while (to > from + 1 && to + this.#heldAt(doc, to, view) > next) to--;
+		}
+		this.#seek(to, doc);
 		return true;
 	}
 
@@ -777,7 +840,8 @@ export class TermBackend {
 	#closeSearch(accept = false): void {
 		const search = this.#search;
 		if (!search) return;
-		this.#anchor = (accept ? search.selectedAnchor : undefined) ?? search.savedAnchor;
+		this.#accepted = accept ? search.selectedAnchor : undefined;
+		this.#anchor = this.#accepted ?? search.savedAnchor;
 		search.dispose();
 		this.#search = undefined;
 	}
@@ -1602,6 +1666,10 @@ export class TermBackend {
 
 	#leavePointerWindow(): void {
 		this.#window = undefined;
+		this.#pinned = undefined;
+		this.#unfolded = undefined;
+		this.#governing = undefined;
+		this.#final = undefined;
 		this.#pointer?.reset();
 		this.#pointer = undefined;
 		this.#index?.dispose();
@@ -1630,6 +1698,10 @@ export class TermBackend {
 			document: () => this.#index!.read(),
 			scroll: delta => this.scroll(delta),
 			scrollTo: offset => this.#seek(offset),
+			reveal: (row, top) => {
+				const doc = this.#index!.read();
+				this.#seek(this.#topShowing(doc, row, top, this.#window!), doc);
+			},
 			now: options.clock ?? (() => performance.now()),
 			wheelLines: options.wheelLines ?? (() => 0),
 			copyOnSelect: options.copyOnSelect ?? (() => true),
@@ -1648,6 +1720,186 @@ export class TermBackend {
 			);
 		}
 		return this.#index.read();
+	}
+
+	/**
+	 * The prompt to pin over a window whose top row is document row `offset` (in `main[index]`) and
+	 * that shows `least` transcript rows wherever it is scrolled: the nearest prompt at or above that
+	 * row, once its text has scrolled above it. One row of it; unfolded, its text rows down to half the
+	 * window, its first image or the next prompt. A scaled span (OSC 66) stays whole. Undefined when
+	 * the pin would cover the next prompt or leave the window no transcript row.
+	 */
+	#pinExtent(
+		doc: TranscriptDocument,
+		main: readonly UiNode[],
+		index: number,
+		offset: number,
+		least: number,
+		width: number,
+	): PinExtent | undefined {
+		const isPrompt = this.#options.isPrompt;
+		if (this.#search || !isPrompt || !this.#options.stickyPrompt?.()) return undefined;
+		const at = this.#promptAbove(main, index, isPrompt);
+		const entry = at < 0 ? undefined : doc.entry(main[at]!);
+		if (!entry) return undefined;
+		const node = entry.node;
+		const source = doc.lines(node);
+		const last = lastTextRow(source);
+		// Text on or below the top row is the prompt itself on screen.
+		if (last < 0 || entry.top + entry.lead + last >= offset) return undefined;
+		// The row the prompt's painter keeps when it has one row (the question under a badge row),
+		// else its first text row.
+		const one = this.#paint(node, width, 1).rows[0];
+		let first = one && plainTranscriptText(one).trim() ? Math.max(0, source.indexOf(one)) : 0;
+		while (!plainTranscriptText(source[first]!).trim()) first++;
+		// A transcript row under the pin wherever the window is scrolled: a pin only the last window
+		// has room for would cover a row that no other window shows.
+		let room = least - 1;
+		// The next prompt takes the pin over when it reaches the top row: leave it in sight until then.
+		for (let i = index + 1; i < main.length; i++) {
+			const next = doc.entry(main[i]!);
+			if (!next) continue;
+			if (next.top >= offset + room) break;
+			if (isPrompt(main[i]!)) {
+				room = next.top - offset;
+				break;
+			}
+		}
+		let take = this.#unfolded === node ? Math.max(1, Math.min(last - first + 1, (least >> 1) - 1, room - 1)) : 1;
+		for (let i = 1; i < take; i++) if (isTranscriptImage(source[first + i]!)) take = i;
+		while (first + take < source.length && coveredCells(source, first + take) > 0) take++;
+		return take < room ? { node, at, source, first, take } : undefined;
+	}
+
+	/** {@link #pinExtent} as drawn: the prompt's rows over the rule row, whose words move between prompts. */
+	#pinPrompt(extent: PinExtent, main: readonly UiNode[], width: number, latest: boolean): PinnedPrompt {
+		const bar = this.#pinBar(width, extent.at < this.#lastPrompt(main), latest);
+		const rows = extent.source.slice(extent.first, extent.first + extent.take);
+		rows.push(bar.row);
+		return { node: extent.node, rows, bar };
+	}
+
+	/** The rule row under a pinned prompt, its words docked at the right end: the rule alone where they do not fit. */
+	#pinBar(width: number, next: boolean, latest: boolean): PinBar {
+		const theme = this.#options.theme();
+		const rule = theme.symbols.box.horizontal;
+		const gap = theme.symbols.symbol("sep.dot") || " ";
+		const between = visibleWidth(gap);
+		const moves = ["previous-prompt", next ? "next-prompt" : undefined, latest ? "end" : undefined] as const;
+		const cells = PIN_WORDS.reduce((sum, word) => sum + word.length, 2 + (PIN_WORDS.length - 1) * between);
+		const controls: PinControl[] = [];
+		const left = width - cells - 1;
+		let row = theme.fg("borderMuted", rule.repeat(left < 1 ? width : left));
+		if (left >= 1) {
+			let col = left + 1;
+			const words = PIN_WORDS.map((word, i) => {
+				const by = moves[i];
+				controls.push({ from: col, to: col + word.length, by });
+				col += word.length + between;
+				return theme.fg(by ? "text" : "dim", word);
+			});
+			row += ` ${words.join(theme.fg("dim", gap))} ${theme.fg("borderMuted", rule)}`;
+		}
+		return { row, controls };
+	}
+
+	/** Index in `main` of its last prompt, -1 without one. It walks back from the tail once per transcript change. */
+	#lastPrompt(main: readonly UiNode[]): number {
+		const known = this.#final;
+		if (known?.main === main) return known.at;
+		const isPrompt = this.#options.isPrompt;
+		let at = main.length - 1;
+		while (at >= 0 && !isPrompt?.(main[at]!)) at--;
+		this.#final = { main, at };
+		return at;
+	}
+
+	/**
+	 * The top row that pins prompt `node` over the start of its answer: the row after its text, or
+	 * further down while the pin still ends above the next block. Undefined when no pin shows there.
+	 */
+	#landing(doc: TranscriptDocument, node: UiNode, view: SessionWindow): number | undefined {
+		const entry = doc.entry(node);
+		if (!entry) return undefined;
+		const last = lastTextRow(untrack(() => doc.lines(node)));
+		const end = entry.top + entry.lead + last + 1;
+		// A window cannot start past the last one: that prompt has no row to be pinned from.
+		const maxTop = doc.rows - view.rows;
+		const held = last < 0 || end > maxTop ? 0 : this.#heldAt(doc, end, view);
+		if (!held) return undefined;
+		const after = doc.at(entry.top + entry.size);
+		const at = after ? Math.min(maxTop, Math.max(end, after.top + after.lead - held)) : end;
+		return at === end || this.#heldAt(doc, at, view) === held ? at : end;
+	}
+
+	/**
+	 * A prompt move with the sticky prompt on lands where the prompt is pinned, folded, over the start
+	 * of its answer: up, the prompt of the answer on screen first. False with no such row to move to:
+	 * the caller moves as without the setting.
+	 */
+	#stepPinned(main: readonly UiNode[], step: 1 | -1, view: SessionWindow): boolean {
+		const isPrompt = this.#options.isPrompt!;
+		const doc = this.#index!.read();
+		const origin = this.#anchor && doc.entry(this.#anchor.node);
+		const from = origin
+			? origin.top + Math.min(this.#anchor!.row, origin.size - 1)
+			: Math.max(0, doc.rows - view.rows);
+		const top = doc.at(from);
+		if (!top) return false;
+		const unfolded = this.#unfolded;
+		this.#unfolded = undefined;
+		for (let i = top.index + (step > 0 ? 1 : 0); i >= 0 && i < main.length; i += step) {
+			const node = main[i]!;
+			if (!isPrompt(node)) continue;
+			const to = this.#landing(doc, node, view) ?? doc.entry(node)?.top;
+			if (to === undefined || (step < 0 && to >= from)) continue;
+			this.#seek(to, doc);
+			return true;
+		}
+		this.#unfolded = unfolded;
+		return false;
+	}
+
+	/**
+	 * Index in `main` of the nearest prompt at or above block `index`, -1 without one. It walks only
+	 * the blocks the window moved over since the last answer, not the transcript above it.
+	 */
+	#promptAbove(main: readonly UiNode[], index: number, isPrompt: (node: UiNode) => boolean): number {
+		const known = this.#governing;
+		const reuse = known?.main === main && known.at <= index ? known : undefined;
+		const floor = reuse ? Math.min(reuse.index, index) : -1;
+		let at = index;
+		while (at > floor && !isPrompt(main[at]!)) at--;
+		if (reuse && at === floor) at = reuse.at;
+		if (!reuse || at !== reuse.at || index > reuse.index) this.#governing = { main, index, at };
+		return at;
+	}
+
+	/** Rows the pin covers once document row `offset` is the top row of `view`. */
+	#heldAt(doc: TranscriptDocument, offset: number, view: Pick<SessionWindow, "least" | "width">): number {
+		const first = this.#options.stickyPrompt?.() ? doc.at(offset) : undefined;
+		if (!first) return 0;
+		const extent = untrack(() =>
+			this.#pinExtent(doc, this.#surface.main(), first.index, offset, view.least, view.width),
+		);
+		return extent ? extent.take + 1 : 0;
+	}
+
+	/**
+	 * The top row for a window that shows document row `row`: `top`, or the nearest row above it
+	 * whose pin leaves `row` in sight.
+	 */
+	#topShowing(
+		doc: TranscriptDocument,
+		row: number,
+		top: number,
+		view: Pick<SessionWindow, "rows" | "least" | "width">,
+	): number {
+		// No window starts past the last one, whatever pin a top row down there would hold.
+		let at = Math.min(top, Math.max(0, doc.rows - view.rows));
+		for (let held = this.#heldAt(doc, at, view); held && at + held > row; held = this.#heldAt(doc, at, view))
+			at = Math.max(0, row - held);
+		return at;
 	}
 
 	/**
@@ -1692,11 +1944,18 @@ export class TermBackend {
 		}
 
 		const maxTop = Math.max(0, doc.rows - room);
+		const least = lane ? room : room - 1;
 		const anchor = this.#anchor;
 		const anchored = anchor && doc.entry(anchor.node);
 		const placed = anchored && placeReadingAnchor(anchor, anchored, doc, width);
-		const offset =
+		let offset =
 			room && anchored && placed ? Math.min(maxTop, anchored.top + Math.min(placed.row, anchored.size - 1)) : maxTop;
+		if (room && anchored && placed && anchor === this.#accepted) {
+			// The match is the window's top row, where the pin would cover it: the window starts above it.
+			const row = anchored.top + Math.min(placed.row, anchored.size - 1);
+			offset = this.#topShowing(doc, row, row, { rows: room, least, width });
+		}
+		this.#accepted = undefined;
 		const first = doc.at(offset);
 		const index = first?.index ?? main.length;
 		const skip = first ? offset - first.top : 0;
@@ -1711,30 +1970,42 @@ export class TermBackend {
 		// The window: entry rows from the top down, the indicator taking its last row while anchored.
 		const indicator = below > 0 && !lane && room > 1;
 		const content = indicator ? room - 1 : room;
+		// A pinned prompt covers the top rows instead of pushing them: the rows drawn under it start
+		// `held` rows further down the document, so pinning or unfolding never moves the reading position.
+		const extent = first ? this.#pinExtent(doc, main, index, offset, least, width) : undefined;
+		const pinned = extent && this.#pinPrompt(extent, main, width, below > 0);
+		if (pinned?.node !== this.#unfolded) this.#unfolded = undefined;
+		this.#pinned = pinned;
+		const held = pinned ? pinned.rows.length : 0;
+		const head = held ? doc.at(offset + held) : first;
+		const begin = head?.index ?? main.length;
+		const cut = head ? offset + held - head.top : 0;
+		const body = content - held;
 		const window: string[] = [];
-		for (let i = index; i < main.length && window.length < content; i++) {
+		for (let i = begin; i < main.length && window.length < body; i++) {
 			const rows = size(i);
 			if (rows === 0) continue;
 			const node = main[i]!;
 			const block = this.#paint(node, width);
 			const lead = rows - block.rows.length;
 			// Window row of the block's first row (negative: cut above the window).
-			const top = window.length + lead - (i === index ? skip : 0);
-			for (let r = i === index ? skip : 0; r < rows && window.length < content; r++) {
+			const top = window.length + lead - (i === begin ? cut : 0);
+			for (let r = i === begin ? cut : 0; r < rows && window.length < body; r++) {
 				const raw = r < lead ? "" : block.rows[r - lead]!;
 				window.push(search ? search.highlight(node, r, raw) : raw);
 			}
 			if (this.#options.images) {
 				const from = Math.max(0, -top);
-				const to = Math.min(block.rows.length, content - top);
+				const to = Math.min(block.rows.length, body - top);
 				clipViewportImages(window, top + from, block.rows, from, to, this.#options.images.rasterCell().h);
 			}
 			if (block.cursor && this.#surface.focused()) {
 				const row = top + block.cursor.row;
-				if (row >= 0 && row < window.length) cursor = { row, col: block.cursor.col };
+				if (row >= 0 && row < window.length) cursor = { row: row + held, col: block.cursor.col };
 			}
 			for (const hit of block.hits ?? []) {
-				if (top + hit.row >= 0 && top + hit.row + hit.height <= window.length) hits.push({ hit, top, left: 0 });
+				if (top + hit.row >= 0 && top + hit.row + hit.height <= window.length)
+					hits.push({ hit, top: top + held, left: 0 });
 			}
 		}
 		dropCutImages(window, 0);
@@ -1742,14 +2013,16 @@ export class TermBackend {
 			const theme = this.#options.theme();
 			window.push(truncate(theme.fg("dim", `↓ ${below} ${below === 1 ? "line" : "lines"} below`), width, ""));
 		}
-		while (window.length < room) window.push("");
+		while (window.length < room - held) window.push("");
 		this.#window = {
 			top: index < main.length ? { node: main[index]!, row: skip } : undefined,
 			rows: room,
 			width,
+			least,
 			wheel,
 		};
 
+		if (pinned) window.unshift(...pinned.rows);
 		this.#sessionPointer().update(
 			{
 				doc,
@@ -1758,6 +2031,7 @@ export class TermBackend {
 				content: Math.min(content, doc.rows - offset),
 				width,
 				scrollbar: lane && room > 0 && doc.rows > room,
+				held,
 			},
 			window,
 			this.#options.theme(),
@@ -1902,9 +2176,26 @@ export class TermBackend {
 				return;
 			}
 		}
-		if (pointer && !cover) {
-			pointer.input(mouse, viewportRow);
+		if (!pointer || cover) return;
+		const pinned = this.#pinned;
+		if (
+			pinned &&
+			viewportRow < pinned.rows.length &&
+			mouse.col < (this.#window?.width ?? 0) &&
+			mouse.action === "press" &&
+			mouse.button === "left" &&
+			!mouse.mods.length
+		) {
+			const control =
+				viewportRow === pinned.rows.length - 1
+					? pinned.bar.controls.find(word => mouse.col >= word.from && mouse.col < word.to)
+					: undefined;
+			// A word moves between prompts; a click anywhere else folds or unfolds the pinned prompt
+			// where it is. The pointer selects nothing on its rows.
+			if (control?.by) this.scroll(control.by);
+			else if (!control) this.#unfolded = this.#unfolded ? undefined : pinned.node;
 		}
+		pointer.input(mouse, viewportRow);
 	}
 
 	/** Point the hover state at the topmost hit under the pointer (painters band it via `cx.hovered`). */

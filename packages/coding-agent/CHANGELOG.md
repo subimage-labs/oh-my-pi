@@ -5,6 +5,7 @@
 ### Added
 
 - The Fireworks Tier setting now also applies to Fireworks Nexus models that have a Priority lane ([#23851](https://github.com/can1357/oh-my-pi/pull/23851) by [@eggpeat](https://github.com/eggpeat)).
+- Enable `tui.stickyPrompt` to keep the prompt you scrolled past pinned at the top of the fullscreen transcript, above a rule with `Prev`, `Next` and `Latest`. Click a word to move between prompts or back to the tail, or click the prompt to unfold it in place.
 
 ### Changed
 

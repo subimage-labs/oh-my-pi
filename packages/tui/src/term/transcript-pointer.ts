@@ -14,9 +14,11 @@ interface PointerWindow {
 	readonly top: number;
 	readonly width: number;
 	readonly rows: number;
-	/** Actual visible document rows, excluding padding, indicator and dock. */
+	/** Document rows of the window, excluding padding, indicator and dock. */
 	readonly content: number;
 	readonly scrollbar: boolean;
+	/** Leading rows of {@link content} the pinned prompt covers. */
+	readonly held: number;
 }
 
 interface PointerHost {
@@ -24,6 +26,8 @@ interface PointerHost {
 	document(): TranscriptDocument;
 	scroll(delta: number): void;
 	scrollTo(offset: number): void;
+	/** Scroll to top row `top`, or as far above it as the pinned prompt needs to leave document row `row` in sight. */
+	reveal(row: number, top: number): void;
 	now(): number;
 	wheelLines(): number;
 	copyOnSelect(): boolean;
@@ -70,7 +74,7 @@ function wordAt(text: string, offset: number): [number, number] {
 
 function spanAt(view: PointerWindow, pointer: Pointer, unit: Unit): Span | undefined {
 	if (view.content === 0) return undefined;
-	const row = view.top + Math.max(0, Math.min(view.content - 1, pointer.row));
+	const row = view.top + Math.max(view.held, Math.min(view.content - 1, pointer.row));
 	const entry = view.doc.at(row);
 	if (!entry) return undefined;
 	const { text, cells } = transcriptLine(view.doc.line(row));
@@ -151,7 +155,7 @@ export class TranscriptPointer {
 		const bounds = this.#bounds();
 		if (bounds) {
 			for (
-				let row = Math.max(bounds.first, view.top);
+				let row = Math.max(bounds.first, view.top + view.held);
 				row <= Math.min(bounds.last, view.top + view.content - 1);
 				row++
 			) {
@@ -286,9 +290,8 @@ export class TranscriptPointer {
 		const entry = doc.at(row)!;
 		this.#focus = { node: entry.node, row: row - entry.top - entry.lead, text: line.text, start: caret, end: caret };
 		this.#active = row !== a || anchor !== caret;
-		if (row < view.top) this.host.scrollTo(row);
-		else if (row >= view.top + view.content)
-			this.host.scrollTo(Math.min(doc.rows - view.rows, Math.max(0, row - view.rows + 2)));
+		if (row < view.top + view.held) this.host.reveal(row, row);
+		else if (row >= view.top + view.content) this.host.reveal(row, Math.max(0, row - view.rows + 2));
 		return true;
 	}
 
@@ -307,11 +310,13 @@ export class TranscriptPointer {
 
 	#autoScroll(pointer: Pointer): void {
 		const view = this.#view!;
-		if (!view.content || (pointer.row > 0 && pointer.row < view.content - 1)) {
+		const up = pointer.row <= view.held;
+		if (!view.content || (!up && pointer.row < view.content - 1)) {
 			this.#stopEdge();
 			return;
 		}
-		this.#edge = pointer;
+		// The top edge is kept as row 0: the covered rows can change before the next tick.
+		this.#edge = up ? { row: 0, col: pointer.col } : pointer;
 		if (this.#timer) return;
 		this.#timer = setInterval(() => {
 			const current = this.#view;
@@ -390,7 +395,7 @@ export class TranscriptPointer {
 			this.host.scrollTo(view.doc.rows - view.rows);
 			return;
 		}
-		if (row < 0 || row >= view.content || mouse.col < 0 || mouse.col >= view.width) {
+		if (row < view.held || row >= view.content || mouse.col < 0 || mouse.col >= view.width) {
 			this.reset();
 			return;
 		}
