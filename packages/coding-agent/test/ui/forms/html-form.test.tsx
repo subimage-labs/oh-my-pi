@@ -65,6 +65,8 @@ interface FormTermOptions {
 	widgets?: number;
 	/** `showHardwareCursor`: whether the terminal's cursor marks the caret. */
 	terminalCursor?: () => boolean;
+	/** Passes `onPasteImage`, so that the open box takes pasted images. */
+	images?: boolean;
 }
 
 /** A focused HTML form dialog in a test terminal; dispose with `using`. */
@@ -73,7 +75,7 @@ function formTerm(html: string, options: FormTermOptions = {}) {
 	const onSubmit = vi.fn();
 	const model = new HtmlFormModel(
 		parseHtmlForm(html),
-		{ onSubmit, onCancel: noop },
+		{ onSubmit, onCancel: noop, ...(options.images ? { onPasteImage: noop } : {}) },
 		options.vim ? { vim: { startMode: () => "normal" } } : undefined,
 	);
 	const skipNotice = options.skipNotice;
@@ -1002,6 +1004,187 @@ test("the mouse wheel over the card scrolls a question taller than the card both
 	);
 	expect(shows("Alpha")).toBe(true);
 	expect([model.active(), model.row()]).toEqual([0, 0]);
+});
+
+/** Five two-option questions: each fits the card when open, while the form (18 rows for the card's 9) does not. */
+const TALL_FORM = `<form>${Array.from({ length: 5 }, (_, i) => question(i + 1)).join("")}</form>`;
+
+test.each<[number, "wheel-down" | "wheel-up"]>([
+	[1, "wheel-down"],
+	[5, "wheel-up"],
+])("the wheel scrolls the card from question %i to the form's far end and back (%s), changing nothing", (n, away) => {
+	using f = formTerm(TALL_FORM, { columns: 60 });
+	const { term, model, shows, wheel } = f;
+	model.open(n - 1);
+	// The answer is the second option: the wheel must leave it, and the highlight on it, as they are.
+	term.press("down");
+	term.press("space");
+	const answered = () => {
+		expect([model.active(), model.row()]).toEqual([n - 1, 1]);
+		expect([...model.answer(n - 1).checked]).toEqual([1]);
+	};
+	// Down ends at Submit and up at the form's first row: the card sets out from the other end.
+	const far = away === "wheel-down" ? "Submit" : "Question 1";
+	const home = away === "wheel-down" ? "Question 1" : "Submit";
+	const back = away === "wheel-down" ? "wheel-up" : "wheel-down";
+	answered();
+	expect([shows(home), shows(far)]).toEqual([true, false]);
+	// Each way, the end reached shows and the other is out of view: the card is at the form's edge.
+	for (const [button, edge, outOfView] of [
+		[away, far, home],
+		[back, home, far],
+	] as const) {
+		repeatUntil(
+			() => {
+				wheel(button);
+				answered();
+			},
+			() => shows(edge),
+			12,
+		);
+		expect([shows(edge), shows(outOfView)]).toEqual([true, false]);
+	}
+});
+
+test("the card takes the wheel while the form hides rows that way, stops at the form's edges, then lets the wheel through", () => {
+	using f = formTerm(TALL_FORM, { columns: 60 });
+	const { term, model, shows } = f;
+	// The middle question: the form hides rows on both sides of the card.
+	model.open(2);
+	term.render();
+	expect([shows("Question 1"), shows("Submit")]).toEqual([false, false]);
+	/** What the card answers to one report, once the terminal has painted it. */
+	const report = (delta: 1 | -1) => {
+		const took = model.wheel(delta);
+		term.render();
+		return took;
+	};
+	/** Wheels toward `edge` until it shows, every report taken; the next is refused and changes nothing. */
+	const reaches = (delta: 1 | -1, edge: string) => {
+		repeatUntil(
+			() => expect(report(delta)).toBe(true),
+			() => shows(edge),
+			12,
+		);
+		expect(shows(edge)).toBe(true);
+		const atEdge = term.screen();
+		expect(report(delta)).toBe(false);
+		expect(term.screen()).toEqual(atEdge);
+	};
+	reaches(1, "Submit");
+	reaches(-1, "Question 1");
+});
+
+test("a form that fits the card never takes the wheel", () => {
+	// Nine rows: the card's whole capacity, so the form is on it from its first row to Submit.
+	using f = formTerm(`<form>${question(1)}${question(2)}</form>`, { columns: 60 });
+	const { model, term } = f;
+	const before = term.screen();
+	expect(model.wheel(1)).toBe(false);
+	expect(model.wheel(-1)).toBe(false);
+	term.render();
+	expect(term.screen()).toEqual(before);
+});
+
+test("Up brings the open question's highlighted option back onto the card after the wheel scrolled it off", () => {
+	using f = formTerm(TALL_FORM, { columns: 60 });
+	const { term, model, shows, wheel } = f;
+	// On the first option, Up cannot move the highlight: only the scroll can bring the option back.
+	repeatUntil(
+		() => wheel("wheel-down"),
+		() => !shows("Q1 first"),
+		12,
+	);
+	expect(shows("Q1 first")).toBe(false);
+	term.press("up");
+	expect([shows("Q1 first"), model.active(), model.row()]).toEqual([true, 0, 0]);
+});
+
+test("Down off the open question's last row reaches Submit after the wheel scrolled it off the card", () => {
+	using f = formTerm(TALL_FORM, { columns: 60 });
+	const { term, model, shows, wheel } = f;
+	model.open(4);
+	// The last row: Down leaves the question for Submit, and the card must follow the highlight.
+	const last = model.rows(4).at(-1)!;
+	repeatUntil(
+		() => term.press("down"),
+		() => model.row() === last,
+		3,
+	);
+	repeatUntil(
+		() => wheel("wheel-up"),
+		() => !shows("Submit"),
+		12,
+	);
+	expect(shows("Submit")).toBe(false);
+	term.press("down");
+	expect([model.active(), shows("Submit")]).toEqual(["submit", true]);
+});
+
+test("keys ahead of the frame after the wheel open the card on the question they reach", () => {
+	using f = formTerm(TALL_FORM, { columns: 60 });
+	const { model, shows, wheel } = f;
+	model.open(2);
+	wheel("wheel-up");
+	expect(shows("Question 2")).toBe(true);
+	// Tab ends the wheel's reach and opens question 4; still drawn for question 3, each PageUp only scrolls.
+	f.burst("tab", "pageUp", "pageUp");
+	expect([model.active(), shows("Q4 first")]).toEqual([3, true]);
+});
+
+test("the wheel still takes the card off the open question after keys ahead of the frame scrolled past its top", () => {
+	using f = formTerm(TALL_FORM, { columns: 60 });
+	const { term, model, shows } = f;
+	f.burst("right", "up", "up", "up");
+	expect(shows("Q1 second")).toBe(false);
+	expect(model.wheel(-1)).toBe(true);
+	term.render();
+	expect(shows("Q1 second")).toBe(true);
+});
+
+test("the wheel skips no row of the form on a card that shows a single row", () => {
+	// One row of the form on the card: a step of three would leave two rows in three unseen.
+	using f = formTerm(`<form>${question(1, marked(1, 12))}${question(2)}</form>`, { columns: 60, terminalRows: 5 });
+	const { term, model, marks } = f;
+	const seen = new Set(marks());
+	let refused = false;
+	repeatUntil(
+		() => {
+			refused = !model.wheel(1);
+			term.render();
+			for (const mark of marks()) seen.add(mark);
+		},
+		() => refused,
+		40,
+	);
+	expect(refused).toBe(true);
+	expect([...seen].sort((a, b) => a - b)).toEqual(Array.from({ length: 12 }, (_, i) => i + 1));
+});
+
+test("a hidden card lets the wheel through", () => {
+	using f = formTerm(TALL_FORM, { columns: 60 });
+	const { term, model } = f;
+	term.press("alt+h");
+	expect([model.wheel(1), model.wheel(-1)]).toEqual([false, false]);
+});
+
+test("a pasted image scrolls the card back to its box", () => {
+	// A labelled input between two-option questions: the form outgrows the card, with rows below the input.
+	using f = formTerm(
+		`<form>${question(1)}${question(2)}<label>Note <input name="note"></label>${question(3)}${question(4)}${question(5)}</form>`,
+		{ columns: 60, images: true },
+	);
+	const { term, model, shows, wheel } = f;
+	model.open(2);
+	repeatUntil(
+		() => wheel("wheel-down"),
+		() => !shows("Note"),
+		12,
+	);
+	expect(shows("Note")).toBe(false);
+	expect(model.attachImage(NATIVE_IMAGE, { width: 1, height: 1 })).toBe(true);
+	term.render();
+	expect(shows("Note")).toBe(true);
 });
 
 test("arrow keys read a tall gap between fields in the same question before moving focus", () => {

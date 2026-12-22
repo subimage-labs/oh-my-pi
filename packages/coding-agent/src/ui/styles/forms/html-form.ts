@@ -9,8 +9,8 @@
  *
  * The box is as tall as the tallest column any field could open (at most
  * 70% of the terminal); a longer column scrolls with a bar, keeping the
- * highlighted row in view and moving as little as it can. Collapsed (alt+h)
- * the card is one line.
+ * highlighted row in view and moving as little as it can until the wheel
+ * scrolls it. Collapsed (alt+h) the card is one line.
  */
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import { type Block, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
@@ -966,10 +966,12 @@ function paintHtmlForm(node: UiNode, cx: PaintContext): Block {
 		below: Math.max(0, Math.min(boundaryDown, lines.length) - (offset + rows)),
 		questionAbove: Math.max(0, offset - column.groupStart),
 		questionBelow: Math.max(0, Math.min(column.groupEnd, lines.length) - (offset + rows)),
+		formAbove: offset,
+		formBelow: maxOffset - offset,
 		upReveal: offset + rows - column.focusEnd,
 		downReveal: column.focusStart - offset,
 	};
-	offset -= Math.max(-model.painted.questionBelow, Math.min(model.scroll(), model.painted.questionAbove));
+	offset -= model.shown(model.painted);
 	const content: string[] = [];
 	const scrolls = lines.length > rows;
 	const thumb = scrolls ? Math.max(1, Math.floor((rows * rows) / lines.length)) : 0;

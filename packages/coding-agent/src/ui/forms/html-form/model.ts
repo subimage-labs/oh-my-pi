@@ -59,6 +59,8 @@ interface Painted {
 	below: number;
 	questionAbove: number;
 	questionBelow: number;
+	formAbove: number;
+	formBelow: number;
 	upReveal: number;
 	downReveal: number;
 }
@@ -137,6 +139,11 @@ interface PasteReservation {
 	open: boolean;
 }
 
+/** `scroll` held to what a painted card can move: `above` rows up, `below` rows down. */
+function clampScroll(scroll: number, above: number, below: number): number {
+	return Math.min(Math.max(scroll, 0 - below), above);
+}
+
 function boxKey(box: TextBox): string {
 	return box.kind === "note" ? "note" : `${box.kind}:${box.field}`;
 }
@@ -204,9 +211,12 @@ export class HtmlFormModel {
 	readonly hidden = signal(false);
 	/** Rows the card is scrolled past where the highlight anchors it: positive up, negative down. */
 	readonly scroll = signal(0);
+	/** The mouse wheel set {@link scroll}: it reaches the whole form, not the open question alone, until a key. */
+	readonly #wheeled = signal(false);
 	/**
-	 * The card as the terminal last drew it, for the field and row it drew: rows of the open group
-	 * above and below the anchored card, and how far it can scroll with the highlight still on it.
+	 * The card as the terminal last drew it, for the field and row it drew: rows of the open group, of
+	 * the open question and of the whole form above and below the anchored card, and how far keys can
+	 * scroll it with the highlight still on it.
 	 * Undefined before the first paint and in Tern, where arrow keys never scroll.
 	 */
 	painted: Painted | undefined;
@@ -646,16 +656,32 @@ export class HtmlFormModel {
 		if (untrack(this.active) === active) this.#keepScroll = true;
 	}
 
-	/** A mouse-wheel tick over the terminal card; false once nothing more of the open question is hidden that way. */
+	/** The scroll a card painted as `here` shows: within the open question, or within the form once wheeled. */
+	shown(here: Painted): number {
+		return this.#wheeled()
+			? clampScroll(this.scroll(), here.formAbove, here.formBelow)
+			: clampScroll(this.scroll(), here.questionAbove, here.questionBelow);
+	}
+
+	/** A mouse-wheel tick over the terminal card scrolls the whole form; false once nothing more is hidden that way. */
 	wheel(delta: 1 | -1): boolean {
 		const here = this.#paintedHere();
-		return here !== undefined && this.#scrollQuestion(here, delta, WHEEL_ROWS);
+		if (!here || untrack(this.hidden)) return false;
+		const shown = untrack(() => this.shown(here));
+		// A card shorter than the step moves by what it shows, so no row is skipped.
+		const next = clampScroll(shown - delta * Math.min(WHEEL_ROWS, here.rows), here.formAbove, here.formBelow);
+		if (next === shown) return false;
+		batch(() => {
+			this.#wheeled.set(true);
+			this.scroll.set(next);
+		});
+		return true;
 	}
 
 	/** Scroll `rows` toward `delta` within the open question's painted bounds; false when already at its edge. */
 	#scrollQuestion(here: Painted, delta: 1 | -1, rows: number): boolean {
-		const shown = Math.max(-here.questionBelow, Math.min(untrack(this.scroll), here.questionAbove));
-		const next = Math.max(-here.questionBelow, Math.min(shown - delta * rows, here.questionAbove));
+		const shown = clampScroll(untrack(this.scroll), here.questionAbove, here.questionBelow);
+		const next = clampScroll(shown - delta * rows, here.questionAbove, here.questionBelow);
 		if (next === shown) return false;
 		this.scroll.set(next);
 		return true;
@@ -861,6 +887,7 @@ export class HtmlFormModel {
 			[image],
 		);
 		this.#editBox(box, doc.insertDocument(cursor, cursor, atom));
+		this.scroll.set(0);
 		return true;
 	}
 
@@ -901,8 +928,13 @@ export class HtmlFormModel {
 		if (key.kind === "release") return this.#key(routed);
 		const here = this.#paintedHere();
 		const scroll = untrack(this.scroll);
-		// The scroll actually on screen: a resize may have shrunk what fits.
-		const shown = here ? Math.max(-here.questionBelow, Math.min(scroll, here.questionAbove)) : scroll;
+		// The scroll a key starts from: a resize may have shrunk what fits, and the wheel may have left the open question.
+		const shown = here ? clampScroll(scroll, here.questionAbove, here.questionBelow) : scroll;
+		if (untrack(this.#wheeled))
+			batch(() => {
+				this.#wheeled.set(false);
+				this.scroll.set(shown);
+			});
 		const box = this.#activeBox();
 		const vim = box && this.vim(box);
 		const vimNormal = vim && untrack(vim.mode) === "normal" && vim.pendingText() === "";
